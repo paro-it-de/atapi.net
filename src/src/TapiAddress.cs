@@ -13,6 +13,7 @@
 // THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS 
 // OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR 
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+// Modified by paro IT GmbH, 2026: async call handles in unmanaged buffers with timeout, no duplicate calls, LINEFORWARD per version, guarded events
 
 using System;
 using System.Linq;
@@ -73,6 +74,14 @@ namespace JulMar.Atapi
         public CallFeatureSet CallFeatures
         {
             get { return _callFeatures; }
+        }
+
+        /// <summary>
+        /// LINEADDRESSSTATE_ flags the address can report (LINEADDRESSCAPS.dwAddressStates).
+        /// </summary>
+        internal int AddressStates
+        {
+            get { return _lac.dwAddressStates; }
         }
 
         /// <summary>
@@ -308,12 +317,19 @@ namespace JulMar.Atapi
         readonly LINEADDRESSSTATUS _las;
         readonly byte[] _rawBuffer;
         readonly int _stringFormat;
+        readonly int _apiVersion;
 
         internal AddressStatus(LINEADDRESSSTATUS las, byte[] rawBuffer, int stringFormat)
+            : this(las, rawBuffer, stringFormat, (int)TapiVersion.V31)
+        {
+        }
+
+        internal AddressStatus(LINEADDRESSSTATUS las, byte[] rawBuffer, int stringFormat, int apiVersion)
         {
             _las = las;
             _rawBuffer = rawBuffer;
             _stringFormat = stringFormat;
+            _apiVersion = apiVersion;
         }
 
         /// <summary>
@@ -440,18 +456,38 @@ namespace JulMar.Atapi
         {
             get
             {
-                var fwdInfo = new ForwardInfo[_las.dwForwardNumEntries];
-                if (_las.dwForwardNumEntries > 0)
+                // Upstream #20 (commit c4dd91c): dwForwardSize is the size of the WHOLE array, not of one
+                // entry. LINEFORWARD has 6 DWORDs (24 bytes) up to TAPI 3.0 and 8 DWORDs (32 bytes, with
+                // dwCallerAddressType/dwDestAddressType) from TAPI 3.1 on - depends on the negotiated version.
+                int entrySize = (_apiVersion >= (int)TapiVersion.V31) ? 32 : 24;
+                int count = _las.dwForwardNumEntries;
+                if (_rawBuffer == null || count <= 0 || _las.dwForwardOffset < 0)
+                    return new ForwardInfo[0];
+                int available = Math.Min(_las.dwForwardSize, _rawBuffer.Length - _las.dwForwardOffset);
+                if (available < 0)
+                    available = 0;
+                count = Math.Min(count, available / entrySize);
+
+                var fwdInfo = new ForwardInfo[count];
+                if (count > 0)
                 {
-                    for (int i = 0; i < _las.dwForwardNumEntries; i++)
+                    int structSize = Marshal.SizeOf(typeof(LINEFORWARD));
+                    for (int i = 0; i < count; i++)
                     {
                         var lfw = new LINEFORWARD();
-                        int size = _las.dwForwardSize;
-                        int pos = i * size;
-                        IntPtr pLpe = Marshal.AllocHGlobal(size);
-                        Marshal.Copy(_rawBuffer, pos + _las.dwForwardOffset, pLpe, size);
-                        Marshal.PtrToStructure(pLpe, lfw);
-                        Marshal.FreeHGlobal(pLpe);
+                        int pos = _las.dwForwardOffset + i * entrySize;
+                        // Zero-filled so the 3.1-only fields stay 0 for 24-byte entries; never over-read the buffer.
+                        IntPtr pLpe = Marshal.AllocHGlobal(structSize);
+                        try
+                        {
+                            Marshal.Copy(new byte[structSize], 0, pLpe, structSize);
+                            Marshal.Copy(_rawBuffer, pos, pLpe, Math.Min(entrySize, structSize));
+                            Marshal.PtrToStructure(pLpe, lfw);
+                        }
+                        finally
+                        {
+                            Marshal.FreeHGlobal(pLpe);
+                        }
 
                         fwdInfo[i] = new ForwardInfo(
                             (ForwardingMode)lfw.dwForwardMode, 
@@ -683,7 +719,7 @@ namespace JulMar.Atapi
             if (ar == null)
                 throw new ArgumentNullException("ar");
 
-            ar.AsyncWaitHandle.WaitOne();
+            PendingTapiRequest.WaitForCompletion(ar);
             var req = (PendingTapiRequest)ar;
             IntPtr ip = req.ApiData;
 
@@ -760,27 +796,17 @@ namespace JulMar.Atapi
             try
             {
                 lpCp = MakeCallParams.ProcessCallParams(_addressId, param, 0);
-                uint hCall;
 
-                int rc = NativeMethods.lineForward(_lineOwner.Handle, 0, _addressId, fwdList, numRingsNoAnswer, out hCall, lpCp);
-                if (rc < 0)
-                    throw new TapiException("lineForward failed", rc);
-                else
+                // hCall is written asynchronously at LINE_REPLY time -> unmanaged buffer, bounded wait.
+                IntPtr cp = lpCp;
+                uint hCall = _lineOwner.TapiManager.InvokeAsyncWithHandles(1, "lineForward",
+                    ph => NativeMethods.lineForward(_lineOwner.Handle, 0, _addressId, fwdList, numRingsNoAnswer, ph, cp))[0];
+
+                if (hCall != 0)
                 {
-                    // Wait for the LINE_REPLY so we don't need to deal with the value type 
-                    // issues of IntPtr being filled in async.
-                    var req = new PendingTapiRequest(rc, null, null);
-                    _lineOwner.TapiManager.AddAsyncRequest(req);
-                    req.AsyncWaitHandle.WaitOne();
-                    if (req.Result < 0)
-                        throw new TapiException("lineForward failed", req.Result);
-
-                    if (hCall != 0)
-                    {
-                        var call = new TapiCall(this, hCall);
-                        AddCall(call);
-                        return call;
-                    }
+                    var call = TapiCall.FindOrCreate(this, hCall);
+                    AddCall(call);
+                    return call;
                 }
             }
             finally
@@ -799,22 +825,12 @@ namespace JulMar.Atapi
         /// </summary>
         public void CancelForward()
         {
-            uint hCall;
-            int rc = NativeMethods.lineForward(_lineOwner.Handle, 0, _addressId, IntPtr.Zero, 0, out hCall, IntPtr.Zero);
-            if (rc < 0)
-                throw new TapiException("lineForward failed", rc);
-            
-            // Wait for the LINE_REPLY so we don't need to deal with the value type 
-            // issues of IntPtr being filled in async.
-            var req = new PendingTapiRequest(rc, null, null);
-            _lineOwner.TapiManager.AddAsyncRequest(req);
-            if (req.AsyncWaitHandle.WaitOne(1000, true))
-            {
-                if (req.Result < 0)
-                    throw new TapiException("lineForward failed", req.Result);
-                if (hCall != 0)
-                    NativeMethods.lineDeallocateCall(hCall);
-            }
+            // unmanaged handle buffer instead of a stack variable (previously only 1 s wait - then TAPI could
+            // write into a stack frame which no longer existed).
+            uint hCall = _lineOwner.TapiManager.InvokeAsyncWithHandles(1, "lineForward",
+                ph => NativeMethods.lineForward(_lineOwner.Handle, 0, _addressId, IntPtr.Zero, 0, ph, IntPtr.Zero))[0];
+            if (hCall != 0)
+                NativeMethods.lineDeallocateCall(hCall);
         }
         #endregion
 
@@ -845,26 +861,17 @@ namespace JulMar.Atapi
             try
             {
                 lpCp = MakeCallParams.ProcessCallParams(_addressId, param, 0);
-                uint hCall;
-                int rc = NativeMethods.lineMakeCall(_lineOwner.Handle, out hCall, address, countryCode, lpCp);
-                if (rc < 0)
-                {
-                    throw new TapiException("lineMakeCall failed", rc);
-                }
-                else
-                {
-                    // Wait for the LINE_REPLY so we don't need to deal with the value type 
-                    // issues of IntPtr being filled in async.
-                    var req = new PendingTapiRequest(rc, null, null);
-                    _lineOwner.TapiManager.AddAsyncRequest(req);
-                    req.AsyncWaitHandle.WaitOne();
-                    if (req.Result < 0)
-                        throw new TapiException("lineMakeCall failed", req.Result);
 
-                    var call = new TapiCall(this, hCall);
-                    AddCall(call);
-                    return call;
-                }
+                // TAPI writes hCall asynchronously when the LINE_REPLY arrives. Previously an "out uint"
+                // stack variable plus WaitOne() without timeout (hang forever if the reply came before the request
+                // was registered). Now: unmanaged buffer, race-free reply matching, 30 s timeout.
+                IntPtr cp = lpCp;
+                uint hCall = _lineOwner.TapiManager.InvokeAsyncWithHandles(1, "lineMakeCall",
+                    ph => NativeMethods.lineMakeCall(_lineOwner.Handle, ph, address, countryCode, cp))[0];
+
+                var call = TapiCall.FindOrCreate(this, hCall);
+                AddCall(call);
+                return call;
             }
             finally
             {
@@ -885,23 +892,12 @@ namespace JulMar.Atapi
         /// <returns>New <see cref="TapiCall"/> object.</returns>
         public ITapiCall Pickup(string alertingAddress, string groupId)
         {
-            uint hCall;
-            int rc = NativeMethods.linePickup(_lineOwner.Handle, _addressId, out hCall, alertingAddress, groupId);
-            if (rc < 0)
-                throw new TapiException("linePickup failed", rc);
-
             // Wait for the LINE_REPLY .. same reason as lineMakeCall..
-            var req = new PendingTapiRequest(rc, null, null);
-            _lineOwner.TapiManager.AddAsyncRequest(req);
-            req.AsyncWaitHandle.WaitOne();
-            if (req.Result < 0)
-                throw new TapiException("linePickup failed", req.Result);
+            uint hCall = _lineOwner.TapiManager.InvokeAsyncWithHandles(1, "linePickup",
+                ph => NativeMethods.linePickup(_lineOwner.Handle, _addressId, ph, alertingAddress, groupId))[0];
 
-            var call = new TapiCall(this, hCall);
-            lock (_calls)
-            {
-                _calls.Add(call);
-            }
+            var call = TapiCall.FindOrCreate(this, hCall);
+            AddCall(call);
             return call;
         }
         #endregion
@@ -923,35 +919,25 @@ namespace JulMar.Atapi
                 if (mcp != null && !String.IsNullOrEmpty(mcp.TargetAddress))
                     callFlags |= NativeMethods.LINECALLPARAMFLAGS_NOHOLDCONFERENCE;
                 lpCp = MakeCallParams.ProcessCallParams(Id, mcp, callFlags);
-                uint hCall, hConfCall;
-                int rc = NativeMethods.lineSetupConference(new HTCALL(), _lineOwner.Handle, out hConfCall, out hCall, conferenceCount, lpCp);
-                if (rc < 0)
+
+                // both handles in one unmanaged buffer (slot 0 = conference, slot 1 = consultation call)
+                IntPtr cp = lpCp;
+                uint[] handles = _lineOwner.TapiManager.InvokeAsyncWithHandles(2, "lineSetupConference",
+                    ph => NativeMethods.lineSetupConference(new HTCALL(), _lineOwner.Handle, ph, ph + 4, conferenceCount, cp));
+                uint hConfCall = handles[0], hCall = handles[1];
+
+                if (hCall != 0)
                 {
-                    throw new TapiException("lineSetupConference failed", rc);
+                    consultCall = TapiCall.FindOrCreate(this, hCall);
+                    AddCall(consultCall);
                 }
                 else
-                {
-                    // Wait for the LINE_REPLY so we don't need to deal with the value type 
-                    // issues of IntPtr being filled in async.
-                    var req = new PendingTapiRequest(rc, null, null);
-                    _lineOwner.TapiManager.AddAsyncRequest(req);
-                    req.AsyncWaitHandle.WaitOne();
-                    if (req.Result < 0)
-                        throw new TapiException("lineSetupConference failed", req.Result);
+                    consultCall = null;
 
-                    if (hCall != 0)
-                    {
-                        consultCall = new TapiCall(this, hCall);
-                        AddCall(consultCall);
-                    }
-                    else
-                        consultCall = null;
+                var confCall = TapiCall.FindOrCreate(this, hConfCall);
+                AddCall(confCall);
 
-                    var confCall = new TapiCall(this, hConfCall);
-                    AddCall(confCall);
-
-                    return confCall;
-                }
+                return confCall;
             }
             finally
             {
@@ -970,23 +956,12 @@ namespace JulMar.Atapi
         /// <returns>New <see cref="TapiCall"/> object.</returns>
         public ITapiCall Unpark(string parkedAddress)
         {
-            uint hCall;
-            int rc = NativeMethods.lineUnpark(_lineOwner.Handle, _addressId, out hCall, parkedAddress);
-            if (rc < 0)
-                throw new TapiException("lineUnpark failed", rc);
-
             // Wait for the LINE_REPLY .. same reason as lineMakeCall..
-            var req = new PendingTapiRequest(rc, null, null);
-            _lineOwner.TapiManager.AddAsyncRequest(req);
-            req.AsyncWaitHandle.WaitOne();
-            if (req.Result < 0)
-                throw new TapiException("lineUnpark failed", req.Result);
+            uint hCall = _lineOwner.TapiManager.InvokeAsyncWithHandles(1, "lineUnpark",
+                ph => NativeMethods.lineUnpark(_lineOwner.Handle, _addressId, ph, parkedAddress))[0];
 
-            var call = new TapiCall(this, hCall);
-            lock (_calls)
-            {
-                _calls.Add(call);
-            }
+            var call = TapiCall.FindOrCreate(this, hCall);
+            AddCall(call);
             return call;
         }
         #endregion
@@ -1006,7 +981,7 @@ namespace JulMar.Atapi
                 vs.dwTotalSize = neededSize;
                 IntPtr lpVs = Marshal.AllocHGlobal(neededSize);
                 Marshal.StructureToPtr(vs, lpVs, true);
-                rc = NativeMethods.lineGetID(_lineOwner.Handle, Id, null, NativeMethods.LINECALLSELECT_ADDRESS, lpVs, deviceClass);
+                rc = NativeMethods.lineGetID(_lineOwner.Handle, Id, new HTCALL(), NativeMethods.LINECALLSELECT_ADDRESS, lpVs, deviceClass); // a null SafeHandle threw ArgumentNullException
                 Marshal.PtrToStructure(lpVs, vs);
                 if (vs.dwNeededSize > neededSize)
                 {
@@ -1065,8 +1040,7 @@ namespace JulMar.Atapi
         internal void OnAddressStateChange(int changedState)
         {
             GatherAddressStatus();
-            if (Changed != null)
-                Changed(this, new AddressInfoChangeEventArgs(this, (AddressInfoChangeTypes)changedState));
+            _lineOwner.TapiManager.RaiseEvent(Changed, this, new AddressInfoChangeEventArgs(this, (AddressInfoChangeTypes)changedState), "AddressChanged");
         }
 
         internal void CheckForExistingCalls()
@@ -1096,7 +1070,8 @@ namespace JulMar.Atapi
                     {
                         // Assume calls are 4 bytes in size.
                         var hCall = (uint) BitConverter.ToInt32(rawBuffer, lcl.dwCallsOffset + (i * 4));
-                        AddCall(new TapiCall(this, hCall));
+                        // reuse an existing object (re-open) instead of a duplicate CallsMap entry
+                        AddCall(TapiCall.FindOrCreate(this, hCall));
                     }
                 }
                 Marshal.FreeHGlobal(pLcl);
@@ -1106,9 +1081,13 @@ namespace JulMar.Atapi
 
         internal void AddCall(TapiCall call)
         {
+            if (call == null)
+                return;
             lock (_calls)
             {
-                _calls.Add(call);
+                // no duplicates (NewCall + CheckForExistingCalls + MakeCall may report the same call)
+                if (!_calls.Contains(call))
+                    _calls.Add(call);
             }
         }
 
@@ -1146,7 +1125,7 @@ namespace JulMar.Atapi
                 Marshal.FreeHGlobal(pLas);
             }
             while (rc == NativeMethods.LINEERR_STRUCTURETOOSMALL);
-            _addrStatus = new AddressStatus(las, rawBuffer, _lineOwner.StringFormat);
+            _addrStatus = new AddressStatus(las, rawBuffer, _lineOwner.StringFormat, (int)_lineOwner.NegotiatedVersion);
         }
 
         /// <summary>
@@ -1160,23 +1139,22 @@ namespace JulMar.Atapi
 
         internal void OnCallStateChange(CallStateEventArgs e)
         {
-            if (CallStateChanged != null)
-            {
-                CallStateChanged(this, e);
-            }
+            _lineOwner.TapiManager.RaiseEvent(CallStateChanged, this, e, "CallStateChanged");
         }
 
         internal void OnCallInfoChange(CallInfoChangeEventArgs e)
         {
-            if (CallInfoChanged != null)
-                CallInfoChanged(this, e);
+            _lineOwner.TapiManager.RaiseEvent(CallInfoChanged, this, e, "CallInfoChanged");
         }
 
         private void HandleNewCall(object sender, NewCallEventArgs e)
         {
+            // the line raises NewCall for all of its addresses - only the owning address takes the call
+            // (previously every address of a multi-address line added it to its call list).
+            if (e.Call == null || e.Call.Address != this)
+                return;
             AddCall(e.Call);
-            if (NewCall != null)
-                NewCall(this, e);
+            _lineOwner.TapiManager.RaiseEvent(NewCall, this, e, "NewCall");
         }
     }
 }

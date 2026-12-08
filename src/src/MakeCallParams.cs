@@ -13,6 +13,7 @@
 // THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS 
 // OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR 
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+// Modified by paro IT GmbH, 2026: LINECALLPARAMS with inline (Unicode) data instead of a pointer to freed memory
 
 using System;
 using System.Text;
@@ -146,10 +147,15 @@ namespace JulMar.Atapi
                 if (param.WantPredictiveDialing)
                     lcp.dwCallParamFlags |= NativeMethods.LINECALLPARAMFLAGS_PREDICTIVEDIAL;
 
-                lcp.dwUserUserInfoSize = (param.UserUserInfo == null) ? 0 : param.UserUserInfo.Length;
+                // variable parts INLINE behind the fixed structure (dwXxxOffset relative to the start of
+                // LINECALLPARAMS, dwXxxSize in bytes, dwTotalSize covers everything). Previously a pointer to a
+                // separately allocated - and immediately freed - buffer was written at the offset (use-after-free),
+                // and the strings were ANSI although the W functions (lineMakeCallW, ...) expect Unicode.
+                byte[] uui = (param.UserUserInfo != null && param.UserUserInfo.Length > 0) ? param.UserUserInfo : null;
+                byte[] origAddress = String.IsNullOrEmpty(param.OriginationAddress) ? null : Encoding.Unicode.GetBytes(param.OriginationAddress + "\0");
+                byte[] targetAddress = String.IsNullOrEmpty(param.TargetAddress) ? null : Encoding.Unicode.GetBytes(param.TargetAddress + "\0");
+
                 lcp.dwNoAnswerTimeout = param.NoAnswerTimeout;
-                lcp.dwOrigAddressSize = String.IsNullOrEmpty(param.OriginationAddress) ? 0 : param.OriginationAddress.Length;
-                lcp.dwTargetAddressSize = String.IsNullOrEmpty(param.TargetAddress) ? 0 : param.TargetAddress.Length;
                 lcp.dwAddressMode = NativeMethods.LINEADDRESSMODE_ADDRESSID;
                 lcp.dwAddressID = addressId;
                 lcp.DialParams.dwDialPause = param.DialPause;
@@ -157,34 +163,44 @@ namespace JulMar.Atapi
                 lcp.DialParams.dwDigitDuration = param.DigitDuration;
                 lcp.DialParams.dwWaitForDialtone = param.WaitForDialtoneDuration;
 
-                lcp.dwTotalSize = Marshal.SizeOf(lcp);
-                if (lcp.dwUserUserInfoSize > 0)
+                int pos = Marshal.SizeOf(lcp);
+                if (uui != null)
                 {
-                    lcp.dwUserUserInfoOffset = lcp.dwTotalSize;
-                    lcp.dwTotalSize += lcp.dwUserUserInfoSize;
+                    lcp.dwUserUserInfoOffset = pos;
+                    lcp.dwUserUserInfoSize = uui.Length;
+                    pos = Align4(pos + uui.Length);
                 }
-                if (lcp.dwOrigAddressSize > 0)
+                if (origAddress != null)
                 {
-                    lcp.dwOrigAddressOffset = lcp.dwTotalSize;
-                    lcp.dwTotalSize += lcp.dwOrigAddressSize;
+                    lcp.dwOrigAddressOffset = pos;
+                    lcp.dwOrigAddressSize = origAddress.Length;
+                    pos = Align4(pos + origAddress.Length);
                 }
-                if (lcp.dwTargetAddressSize > 0)
+                if (targetAddress != null)
                 {
-                    lcp.dwTargetAddressOffset = lcp.dwTotalSize;
-                    lcp.dwTotalSize += lcp.dwTargetAddressSize;
+                    lcp.dwTargetAddressOffset = pos;
+                    lcp.dwTargetAddressSize = targetAddress.Length;
+                    pos = Align4(pos + targetAddress.Length);
                 }
+                lcp.dwTotalSize = pos;
 
                 lpCp = Marshal.AllocHGlobal(lcp.dwTotalSize);
-                Marshal.StructureToPtr(lcp, lpCp, true);
-                if (lcp.dwUserUserInfoSize > 0)
-                    NativeMethods.WriteByteArray(param.UserUserInfo, lpCp, lcp.dwUserUserInfoOffset);
-                if (lcp.dwOrigAddressSize > 0 && param.OriginationAddress != null)
-                    NativeMethods.WriteByteArray(Encoding.Default.GetBytes(param.OriginationAddress), lpCp, lcp.dwOrigAddressOffset);
-                if (lcp.dwTargetAddressSize > 0 && param.TargetAddress != null)
-                    NativeMethods.WriteByteArray(Encoding.Default.GetBytes(param.TargetAddress), lpCp, lcp.dwTargetAddressOffset);
+                Marshal.Copy(new byte[lcp.dwTotalSize], 0, lpCp, lcp.dwTotalSize);
+                Marshal.StructureToPtr(lcp, lpCp, false);
+                if (uui != null)
+                    Marshal.Copy(uui, 0, lpCp + lcp.dwUserUserInfoOffset, uui.Length);
+                if (origAddress != null)
+                    Marshal.Copy(origAddress, 0, lpCp + lcp.dwOrigAddressOffset, origAddress.Length);
+                if (targetAddress != null)
+                    Marshal.Copy(targetAddress, 0, lpCp + lcp.dwTargetAddressOffset, targetAddress.Length);
             }
 
             return lpCp;
+        }
+
+        private static int Align4(int value)
+        {
+            return (value + 3) & ~3;
         }
     }
 }

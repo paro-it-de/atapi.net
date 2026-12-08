@@ -13,6 +13,7 @@
 // THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS 
 // OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR 
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+// Modified by paro IT GmbH, 2026: device class parser, callback cookie instead of function pointer, NewCall delivered in order, lineOpen call params, status message result checked
 
 using System;
 using System.Linq;
@@ -51,25 +52,20 @@ namespace JulMar.Atapi
             if ((_ldc.dwDevCapFlags & NativeMethods.LINEDEVCAPFLAGS_DIALDIALTONE) > 0)
                 _dialChars |= SpecialDialingChars.Dialtone;
 
+            // split the list according to dwStringFormat (previously byte by byte with BitConverter.ToChar and
+            // an off-by-one at the end of the buffer -> ArgumentException, which made Initialize fail completely).
             if (_ldc.dwDeviceClassesSize > 0)
-            {
-                var arr = new List<String>(); int spos = _ldc.dwDeviceClassesOffset;
-                for (int epos = _ldc.dwDeviceClassesOffset; epos < _rawBuffer.Length && epos < _ldc.dwDeviceClassesOffset + _ldc.dwDeviceClassesSize - 2; epos++)
-                {
-                    char ch = BitConverter.ToChar(_rawBuffer, epos);
-                    if (ch == '\0')
-                    {
-                        string s = NativeMethods.GetString(_rawBuffer, spos, epos - spos, _ldc.dwStringFormat);
-                        if (s.Length > 0)
-                            arr.Add(s);
-                        spos = epos + 1;
-                        epos++;
-                    }
-                }
-                _devClasses = arr.ToArray();
-            }
+                _devClasses = NativeMethods.GetStringList(_rawBuffer, _ldc.dwDeviceClassesOffset, _ldc.dwDeviceClassesSize, _ldc.dwStringFormat);
             else
                 _devClasses = new string[0];
+        }
+
+        /// <summary>
+        /// LINEDEVSTATE_ flags the device can report (LINEDEVCAPS.dwLineStates).
+        /// </summary>
+        internal int LineStates
+        {
+            get { return _ldc.dwLineStates; }
         }
 
         /// <summary>
@@ -776,7 +772,6 @@ namespace JulMar.Atapi
         private LineCapabilities _props;
         private LineStatus _status;
         private readonly TapiAddress[] _addresses;
-        private readonly TapiEventCallback _lcb;
         private readonly string _extensionId = "0.0.0.0";
         private EventHandler<DeviceSpecificEventArgs> _devsCallback;
 
@@ -814,7 +809,6 @@ namespace JulMar.Atapi
 		{
             _mgr = mgr;
 			_deviceId = deviceId;
-            _lcb = LineCallback;
 
             LINEEXTENSIONID extId;
             int rc = NativeMethods.lineNegotiateAPIVersion(_mgr.LineHandle, _deviceId, 
@@ -832,9 +826,9 @@ namespace JulMar.Atapi
                 {
                     _addresses[i] = new TapiAddress(this, i);
                     // Forward events from this address
-                    _addresses[i].Changed += delegate(object sender, AddressInfoChangeEventArgs e) { if (AddressChanged != null) AddressChanged(this, e); };
-                    _addresses[i].CallStateChanged += delegate(object sender, CallStateEventArgs e) { if (CallStateChanged != null) CallStateChanged(this, e); };
-                    _addresses[i].CallInfoChanged += delegate(object sender, CallInfoChangeEventArgs e) { if (CallInfoChanged != null) CallInfoChanged(this, e); };
+                    _addresses[i].Changed += delegate(object sender, AddressInfoChangeEventArgs e) { _mgr.RaiseEvent(AddressChanged, this, e, "AddressChanged"); };
+                    _addresses[i].CallStateChanged += delegate(object sender, CallStateEventArgs e) { _mgr.RaiseEvent(CallStateChanged, this, e, "CallStateChanged"); };
+                    _addresses[i].CallInfoChanged += delegate(object sender, CallInfoChangeEventArgs e) { _mgr.RaiseEvent(CallInfoChanged, this, e, "CallInfoChanged"); };
                 }
 
                 _extensionId = String.Format(CultureInfo.CurrentCulture, "{0}.{1}.{2}.{3}", extId.dwExtensionID0, extId.dwExtensionID1, extId.dwExtensionID2, extId.dwExtensionID3);
@@ -921,6 +915,11 @@ namespace JulMar.Atapi
         {
             get { return _hLine; }
         }
+
+        /// <summary>
+        /// Value passed as dwCallbackInstance to lineOpen; TapiManager maps it back to this line.
+        /// </summary>
+        internal int CallbackCookie { get; set; }
 
         /// <summary>
         /// This returns the underlying HTLINE which you can use in your
@@ -1141,21 +1140,39 @@ namespace JulMar.Atapi
             if (IsOpen)
                 throw new TapiException("Line is already open", NativeMethods.LINEERR_OPERATIONUNAVAIL);
 
-            var lcp = new LINECALLPARAMS();
-            lcp.dwTotalSize = Marshal.SizeOf(lcp);
             int privilege = (openMode == Privilege.None) ? NativeMethods.LINECALLPRIVILEGE_NONE :
                 (openMode == Privilege.Monitor) ? NativeMethods.LINECALLPRIVILEGE_MONITOR :
                 (NativeMethods.LINECALLPRIVILEGE_MONITOR | NativeMethods.LINECALLPRIVILEGE_OWNER);
+
+            // LINECALLPARAMS only for LINEOPENOPTION_SINGLEADDRESS (TAPI ignores it otherwise) and passed as a
+            // real pointer to the structure (previously "ref" on a class = pointer to pointer).
+            IntPtr lpCp = IntPtr.Zero;
             if (addressId != -1 && addressId < _addresses.Length)
             {
+                var lcp = new LINECALLPARAMS();
+                lcp.dwTotalSize = Marshal.SizeOf(lcp);
+                lcp.dwAddressMode = NativeMethods.LINEADDRESSMODE_ADDRESSID;
                 lcp.dwAddressID = addressId;
                 privilege |= NativeMethods.LINEOPENOPTION_SINGLEADDRESS;
+                lpCp = Marshal.AllocHGlobal(lcp.dwTotalSize);
+                Marshal.StructureToPtr(lcp, lpCp, false);
             }
             mediaMode &= Capabilities.MediaModes;
 
             uint hLine;
-            int rc = NativeMethods.lineOpen(_mgr.LineHandle, _deviceId, out hLine, _negotiatedVersion, _negotiatedExtVersion,
-                Marshal.GetFunctionPointerForDelegate(_lcb), privilege, (int) mediaMode, ref lcp);
+            int rc;
+            try
+            {
+                // dwCallbackInstance is a cookie which TapiManager maps back to this line (previously a
+                // function pointer to a delegate which was called through Marshal.GetDelegateForFunctionPointer).
+                rc = NativeMethods.lineOpen(_mgr.LineHandle, _deviceId, out hLine, _negotiatedVersion, _negotiatedExtVersion,
+                    new IntPtr(CallbackCookie), privilege, (int) mediaMode, lpCp);
+            }
+            finally
+            {
+                if (lpCp != IntPtr.Zero)
+                    Marshal.FreeHGlobal(lpCp);
+            }
 
             if (rc == NativeMethods.LINEERR_OK)
             {
@@ -1163,7 +1180,7 @@ namespace JulMar.Atapi
                 _hLine = new HTLINE(hLine, true);
 
                 // Turn on reporting for all known messages (TAPI 2.2)
-                NativeMethods.lineSetStatusMessages(Handle, 0x01FFFFFF, 0x000001FF);
+                EnableStatusMessages();
 
                 // Get the current status of the line
                 GatherStatus();
@@ -1178,6 +1195,42 @@ namespace JulMar.Atapi
             else
                 throw new TapiException("lineOpen failed", rc);
 		}
+
+        /// <summary>
+        /// Upstream #37 ("Ringing never fires"): TAPI starts with all LINE_LINEDEVSTATE/LINE_ADDRESSSTATE
+        /// messages disabled. The return code of lineSetStatusMessages was ignored; if the line (TAPI 1.3) or the
+        /// TSP rejects one of the requested bits, NOTHING is enabled - no Ringing, no LineChanged.
+        /// Retry with the states the device declares in its capabilities and report a final failure.
+        /// </summary>
+        private void EnableStatusMessages()
+        {
+            const int allLineStates = 0x01FFFFFF, allAddressStates = 0x000001FF;
+            int rc = NativeMethods.lineSetStatusMessages(Handle, allLineStates, allAddressStates);
+            if (rc >= 0)
+                return;
+
+            int lineStates = (_props != null) ? _props.LineStates & allLineStates : 0;
+            if (lineStates == 0)
+                lineStates = NativeMethods.LINEDEVSTATE_RINGING | NativeMethods.LINEDEVSTATE_CONNECTED | NativeMethods.LINEDEVSTATE_DISCONNECTED |
+                             NativeMethods.LINEDEVSTATE_INSERVICE | NativeMethods.LINEDEVSTATE_OUTOFSERVICE | NativeMethods.LINEDEVSTATE_OPEN |
+                             NativeMethods.LINEDEVSTATE_CLOSE | NativeMethods.LINEDEVSTATE_NUMCALLS | NativeMethods.LINEDEVSTATE_REINIT;
+            int addressStates = 0;
+            foreach (TapiAddress addr in _addresses)
+            {
+                if (addr.Capabilities != null)
+                    addressStates |= addr.Capabilities.AddressStates;
+            }
+            addressStates &= allAddressStates;
+
+            int rc2 = NativeMethods.lineSetStatusMessages(Handle, lineStates, addressStates);
+            if (rc2 < 0)
+                rc2 = NativeMethods.lineSetStatusMessages(Handle, lineStates, 0);
+            if (rc2 < 0)
+                rc2 = NativeMethods.lineSetStatusMessages(Handle, NativeMethods.LINEDEVSTATE_RINGING, 0);
+            if (rc2 < 0)
+                _mgr.ReportError(new TapiException(string.Format(CultureInfo.InvariantCulture,
+                    "lineSetStatusMessages failed for '{0}' - no Ringing/LineChanged/AddressChanged events", Name), rc), "lineOpen");
+        }
 
         /// <summary>
         /// This closes the line device.
@@ -1276,7 +1329,7 @@ namespace JulMar.Atapi
             if (ar == null)
                 throw new ArgumentNullException("ar");
 
-            ar.AsyncWaitHandle.WaitOne();
+            PendingTapiRequest.WaitForCompletion(ar);
             var req = (PendingTapiRequest)ar;
             if (req.Result < 0)
                 throw new TapiException("lineUncompleteCall failed", req.Result);
@@ -1361,28 +1414,19 @@ namespace JulMar.Atapi
             try
             {
                 lpCp = MakeCallParams.ProcessCallParams(0, param, 0);
-                uint hCall;
 
-                int rc = NativeMethods.lineForward(Handle, 1, 0, fwdList, numRingsNoAnswer, out hCall, lpCp);
-                if (rc < 0)
-                    throw new TapiException("lineForward failed", rc);
-                else
+                // hCall is written asynchronously at LINE_REPLY time -> unmanaged buffer, bounded wait.
+                IntPtr cp = lpCp;
+                uint hCall = _mgr.InvokeAsyncWithHandles(1, "lineForward",
+                    ph => NativeMethods.lineForward(Handle, 1, 0, fwdList, numRingsNoAnswer, ph, cp))[0];
+
+                if (hCall != 0)
                 {
-                    // Wait for the LINE_REPLY so we don't need to deal with the value type 
-                    // issues of IntPtr being filled in async.
-                    var req = new PendingTapiRequest(rc, null, null);
-                    _mgr.AddAsyncRequest(req);
-                    req.AsyncWaitHandle.WaitOne();
-                    if (req.Result < 0)
-                        throw new TapiException("lineForward failed", req.Result);
-
-                    if (hCall != 0)
-                    {
-                        var call = new TapiCall(this, hCall);
-                        TapiAddress addrOwner = (TapiAddress)call.Address;
+                    var call = TapiCall.FindOrCreate(this, hCall);
+                    TapiAddress addrOwner = (TapiAddress)call.Address;
+                    if (addrOwner != null)
                         addrOwner.AddCall(call);
-                        return call;
-                    }
+                    return call;
                 }
             }
             finally
@@ -1401,22 +1445,12 @@ namespace JulMar.Atapi
         /// </summary>
         public void CancelForward()
         {
-            uint hCall;
-            int rc = NativeMethods.lineForward(Handle, 1, 0, IntPtr.Zero, 0, out hCall, IntPtr.Zero);
-            if (rc < 0)
-                throw new TapiException("lineForward failed", rc);
-            
-            // Wait for the LINE_REPLY so we don't need to deal with the value type 
-            // issues of IntPtr being filled in async.
-            var req = new PendingTapiRequest(rc, null, null);
-            _mgr.AddAsyncRequest(req);
-            if (req.AsyncWaitHandle.WaitOne(1000, true))
-            {
-                if (req.Result < 0)
-                    throw new TapiException("lineForward failed", req.Result);
-                if (hCall != 0)
-                    NativeMethods.lineDeallocateCall(hCall);
-            }
+            // unmanaged handle buffer instead of a stack variable (previously only 1 s wait - then TAPI could
+            // write into a stack frame which no longer existed).
+            uint hCall = _mgr.InvokeAsyncWithHandles(1, "lineForward",
+                ph => NativeMethods.lineForward(Handle, 1, 0, IntPtr.Zero, 0, ph, IntPtr.Zero))[0];
+            if (hCall != 0)
+                NativeMethods.lineDeallocateCall(hCall);
         }
         #endregion
 
@@ -1555,10 +1589,15 @@ namespace JulMar.Atapi
                 }
                 else if (rc == NativeMethods.LINEERR_OK)
                 {
-                    var buffer = new byte[vs.dwTotalSize];
-                    Marshal.Copy(pVs, buffer, 0, vs.dwTotalSize);
-                    rawBuffer = new byte[vs.dwStringSize];
-                    Array.Copy(buffer, vs.dwStringOffset, rawBuffer, 0, vs.dwStringSize);
+                    var buffer = new byte[neededSize];
+                    Marshal.Copy(pVs, buffer, 0, neededSize);
+                    // offset/size validated against the buffer which was actually allocated
+                    int size = vs.dwStringSize, offset = vs.dwStringOffset;
+                    if (size < 0 || offset < 0 || offset > buffer.Length || size > buffer.Length - offset)
+                        size = 0;
+                    rawBuffer = new byte[size];
+                    if (size > 0)
+                        Array.Copy(buffer, offset, rawBuffer, 0, size);
                 }
                 Marshal.FreeHGlobal(pVs);
             }
@@ -1622,27 +1661,41 @@ namespace JulMar.Atapi
         }
         #endregion
 
-        private void LineCallback(TapiEvent dwMessage, IntPtr dwParam1, IntPtr dwParam2, IntPtr dwParam3)
+        /// <summary>
+        /// Line messages routed by TapiManager (via the dwCallbackInstance cookie) on the dispatcher thread.
+        /// </summary>
+        internal void OnLineMessage(TapiEvent dwMessage, IntPtr dwParam1, IntPtr dwParam2, IntPtr dwParam3)
         {
             switch (dwMessage)
             {
                 case TapiEvent.LINE_ADDRESSSTATE:
-                    _addresses[dwParam1.ToInt32()].OnAddressStateChange(dwParam2.ToInt32());
+                    {
+                        int addressId = NativeMethods.ParamToInt(dwParam1);
+                        if (addressId >= 0 && addressId < _addresses.Length)
+                            _addresses[addressId].OnAddressStateChange(NativeMethods.ParamToInt(dwParam2));
+                    }
                     break;
             
                 case TapiEvent.LINE_LINEDEVSTATE:
-                    HandleDevStateChange(dwParam1.ToInt32(), dwParam2, dwParam3);
+                    HandleDevStateChange(NativeMethods.ParamToInt(dwParam1), dwParam2, dwParam3);
                     break;
 
                 case TapiEvent.LINE_CLOSE:
                     _hLine.SetHandleAsInvalid();
-                    foreach (TapiAddress addr in Addresses)
+                    foreach (TapiAddress addr in _addresses)
                         addr.ClearCalls();
                     GatherStatus();
                     break;
 
                 case TapiEvent.LINE_APPNEWCALL:
-                    HandleNewCall(new TapiCall(_addresses[dwParam1.ToInt32()], (uint)dwParam2.ToInt32()), dwParam3.ToInt32());
+                    {
+                        int addressId = NativeMethods.ParamToInt(dwParam1);
+                        if (addressId < 0 || addressId >= _addresses.Length)
+                            break;
+                        // reuse an existing object for this handle (TAPI reuses handle values; upstream #40/#36)
+                        TapiCall call = TapiCall.FindOrCreate(_addresses[addressId], NativeMethods.HandleToUInt(dwParam2));
+                        HandleNewCall(call, NativeMethods.ParamToInt(dwParam3));
+                    }
                     break;
 
                 case TapiEvent.LINE_DEVSPECIFIC:
@@ -1669,7 +1722,7 @@ namespace JulMar.Atapi
                 DeviceSpecificEventArgs e = (call != null) ?
                     new DeviceSpecificEventArgs(call, dwParam1, dwParam2, dwParam3) :
                     new DeviceSpecificEventArgs(this, dwParam1, dwParam2, dwParam3);
-                _devsCallback(this, e);
+                _mgr.RaiseEvent(_devsCallback, this, e, "DeviceSpecific");
             }
         }
 
@@ -1679,21 +1732,10 @@ namespace JulMar.Atapi
             {
                 Privilege priv = (callPrivileges == NativeMethods.LINECALLPRIVILEGE_NONE) ? Privilege.None :
                     (callPrivileges == NativeMethods.LINECALLPRIVILEGE_MONITOR) ? Privilege.Monitor : Privilege.Owner;
-                foreach (EventHandler<NewCallEventArgs> nc in NewCall.GetInvocationList())
-                {
-                    nc.BeginInvoke(this, new NewCallEventArgs(call, priv),
-                        delegate(IAsyncResult ar) 
-                        {
-                            try
-                            {
-                                var nce = (EventHandler<NewCallEventArgs>)ar.AsyncState;
-                                nce.EndInvoke(ar);
-                            }
-                            catch
-                            {
-                            }
-                        }, nc);
-                }
+                // synchronously on the dispatcher thread, in subscription order (the addresses register the
+                // call first), each handler in its own try/catch. Previously Delegate.BeginInvoke per handler:
+                // no ordering, races with LINE_CALLSTATE, exceptions swallowed, not supported on .NET Core.
+                _mgr.RaiseEvent(NewCall, this, new NewCallEventArgs(call, priv), "NewCall");
             }
         }
 
@@ -1702,13 +1744,11 @@ namespace JulMar.Atapi
             if (notificationType == NativeMethods.LINEDEVSTATE_CAPSCHANGE)
             {
                 GatherDevCaps();
-                if (Changed != null)
-                    Changed(this, new LineInfoChangeEventArgs(this, (LineInfoChangeTypes)notificationType));
+                _mgr.RaiseEvent(Changed, this, new LineInfoChangeEventArgs(this, (LineInfoChangeTypes)notificationType), "LineChanged");
             }
             else if (notificationType == NativeMethods.LINEDEVSTATE_RINGING)
             {
-                if (Ringing != null)
-                    Ringing(this, new RingEventArgs(this, p2.ToInt32(), p3.ToInt32()));
+                _mgr.RaiseEvent(Ringing, this, new RingEventArgs(this, NativeMethods.ParamToInt(p2), NativeMethods.ParamToInt(p3)), "Ringing");
             }
             else if (notificationType == NativeMethods.LINEDEVSTATE_COMPLCANCEL)
             {
@@ -1722,8 +1762,7 @@ namespace JulMar.Atapi
             else
             {
                 GatherStatus();
-                if (Changed != null)
-                    Changed(this, new LineInfoChangeEventArgs(this, (LineInfoChangeTypes)notificationType));
+                _mgr.RaiseEvent(Changed, this, new LineInfoChangeEventArgs(this, (LineInfoChangeTypes)notificationType), "LineChanged");
             }
         }
 

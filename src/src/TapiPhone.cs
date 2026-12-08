@@ -13,6 +13,7 @@
 // THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS 
 // OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR 
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+// Modified by paro IT GmbH, 2026: device class parser, callback cookie instead of function pointer, PHONE_STATE delivered, guarded events
 
 using System;
 using System.Collections.Generic;
@@ -258,24 +259,9 @@ namespace JulMar.Atapi
             _pdc = pdc;
             _rawBuffer = buff;
 
+            // same parser as LineCapabilities (previously byte-wise BitConverter.ToChar without bounds check)
             if (_pdc.dwDeviceClassesSize > 0)
-            {
-                var arr = new List<String>(); int spos = _pdc.dwDeviceClassesOffset;
-                for (int epos = _pdc.dwDeviceClassesOffset; epos < _pdc.dwDeviceClassesOffset + _pdc.dwDeviceClassesSize - 2; epos++)
-                {
-                    char ch = BitConverter.ToChar(_rawBuffer, epos);
-                    if (ch == '\0')
-                    {
-                        string s = NativeMethods.GetString(_rawBuffer, spos, epos - spos, _pdc.dwStringFormat);
-                        if (s.Length > 0)
-                            arr.Add(s);
-                        spos = epos + 1;
-                        epos++;
-                    }
-                }
-                _devClasses = new string[arr.Count];
-                arr.CopyTo(_devClasses);
-            }
+                _devClasses = NativeMethods.GetStringList(_rawBuffer, _pdc.dwDeviceClassesOffset, _pdc.dwDeviceClassesSize, _pdc.dwStringFormat);
             else
                 _devClasses = new string[0];
 
@@ -924,11 +910,10 @@ namespace JulMar.Atapi
             int rc = NativeMethods.phoneSetDisplay(_phoneOwner.Handle, 0, 0, _display, _display.Length+1);
             if (rc < 0)
                 throw new TapiException("phoneSetDisplay failed", rc);
-            var tapiReq = new PendingTapiRequest(rc, null, null);
-            _phoneOwner.TapiManager.AddAsyncRequest(tapiReq);
-            tapiReq.AsyncWaitHandle.WaitOne();
-            if (tapiReq.Result < 0)
-                throw new TapiException("phoneSetDisplay failed", rc);
+            // bounded wait, and report the final result (previously the request id)
+            long result = _phoneOwner.TapiManager.WaitForAsyncReply(rc, "phoneSetDisplay");
+            if (result < 0)
+                throw new TapiException("phoneSetDisplay failed", result);
         }
 
         private string RetrieveDisplayInfo()
@@ -1423,7 +1408,6 @@ namespace JulMar.Atapi
         private readonly int _stringFormat;
         private string _phoneName = string.Empty;
         private HTPHONE _hPhone = new HTPHONE();
-        private readonly TapiEventCallback _pcb;
         private PhoneCapabilities _props;
         private PhoneStatus _status;
         private readonly string _extensionId = "0.0.0.0";
@@ -1441,7 +1425,6 @@ namespace JulMar.Atapi
 		{
             _mgr = mgr;
 			_deviceId = deviceId;
-            _pcb = PhoneCallback;
 
             PHONEEXTENSIONID extId;
             int rc = NativeMethods.phoneNegotiateAPIVersion(_mgr.PhoneHandle, _deviceId, 
@@ -1493,6 +1476,11 @@ namespace JulMar.Atapi
         {
             get { return _hPhone; }
         }
+
+        /// <summary>
+        /// Value passed as dwCallbackInstance to phoneOpen; TapiManager maps it back to this phone.
+        /// </summary>
+        internal int CallbackCookie { get; set; }
 
         internal int StringFormat
         {
@@ -1576,8 +1564,9 @@ namespace JulMar.Atapi
                 throw new TapiException("Phone is already open", NativeMethods.PHONEERR_OPERATIONUNAVAIL);
 
             uint hPhone;
+            // cookie instead of a function pointer to a delegate (see TapiLine.Open)
             int rc = NativeMethods.phoneOpen(_mgr.PhoneHandle, _deviceId, out hPhone, _negotiatedVersion, _negotiatedExtVersion,
-                Marshal.GetFunctionPointerForDelegate(_pcb), privilege);
+                new IntPtr(CallbackCookie), privilege);
 
             if (rc == NativeMethods.PHONEERR_OK)
             {
@@ -1947,19 +1936,21 @@ namespace JulMar.Atapi
             _status = new PhoneStatus(this, ps, rawBuffer);
         }
 
-        private void PhoneCallback(TapiEvent dwMessage, IntPtr dwParam1, IntPtr dwParam2, IntPtr dwParam3)
+        /// <summary>
+        /// Phone messages routed by TapiManager (via the dwCallbackInstance cookie) on the dispatcher thread.
+        /// </summary>
+        internal void OnPhoneMessage(TapiEvent dwMessage, IntPtr dwParam1, IntPtr dwParam2, IntPtr dwParam3)
         {
             switch (dwMessage)
             {
                 case TapiEvent.PHONE_BUTTON:
                     {
-                        int buttonId = dwParam1.ToInt32();
+                        int buttonId = NativeMethods.ParamToInt(dwParam1);
                         if (buttonId >= 0 && buttonId < _buttons.Count)
                         {
                             PhoneButton pb = _buttons[buttonId];
-                            pb.ProcessButtonNotify((ButtonMode)dwParam2.ToInt32(), (ButtonState)dwParam3.ToInt32());
-                            if (PhoneButtonPressed != null)
-                                PhoneButtonPressed(this, new PhoneButtonPressEventArgs(this, pb, (ButtonState) dwParam3.ToInt32()));
+                            pb.ProcessButtonNotify((ButtonMode)NativeMethods.ParamToInt(dwParam2), (ButtonState)NativeMethods.ParamToInt(dwParam3));
+                            _mgr.RaiseEvent(PhoneButtonPressed, this, new PhoneButtonPressEventArgs(this, pb, (ButtonState)NativeMethods.ParamToInt(dwParam3)), "PhoneButtonPressed");
                         }
                     }
                     break;
@@ -1975,9 +1966,9 @@ namespace JulMar.Atapi
 
                 case TapiEvent.PHONE_STATE:
                     GatherStatus();
-                    _display.Invalidate();
-                    if (PhoneStateChanged != null)
-                        PhoneStateChanged(this, new PhoneStateEventArgs(this, (PhoneStateChangeTypes) dwParam1));
+                    if (_display != null) // phones without display threw NullReferenceException
+                        _display.Invalidate();
+                    _mgr.RaiseEvent(PhoneStateChanged, this, new PhoneStateEventArgs(this, (PhoneStateChangeTypes)NativeMethods.ParamToInt(dwParam1)), "PhoneStateChanged");
                     break;
 
                 default:
@@ -1989,7 +1980,7 @@ namespace JulMar.Atapi
         private void OnDeviceSpecific(IntPtr param1, IntPtr param2, IntPtr param3)
         {
             if (_devsCallback != null)
-                _devsCallback(this, new DeviceSpecificEventArgs(this, param1, param2, param3));
+                _mgr.RaiseEvent(_devsCallback, this, new DeviceSpecificEventArgs(this, param1, param2, param3), "DeviceSpecific");
         }
 
         /// <summary>

@@ -14,6 +14,8 @@
 // OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR 
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+// Modified by paro IT GmbH, 2026: error code formatted as 32-bit hex (0x8000004B instead of 0xFFFFFFFF8000004B)
+
 using System;
 using System.Runtime.Serialization;
 using System.Globalization;
@@ -73,7 +75,7 @@ namespace JulMar.Atapi
         /// <param name="rc">Tapi RC</param>
         /// <param name="innerException">Inner Exception passed to base class</param>
         public TapiException(string msg, long rc, Exception innerException)
-            : base(string.Format(CultureInfo.CurrentCulture, "{0} [0x{1:X}] {2}", msg, rc, LookupErrorMessage(rc)), innerException)
+            : base(string.Format(CultureInfo.CurrentCulture, "{0} [0x{1:X8}] {2}", msg, unchecked((uint)rc), (LookupErrorMessage(rc) ?? string.Empty).Trim()), innerException)
         {
             _err = rc;
         }

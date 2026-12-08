@@ -13,6 +13,7 @@
 // THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS 
 // OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR 
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+// Modified by paro IT GmbH, 2026: x64-safe handle/param conversion, async output buffers as IntPtr, fixed P/Invoke signatures and GetString
 
 using System;
 using System.Text;
@@ -76,7 +77,7 @@ namespace JulMar.Atapi.Interop
         }
 
         internal HTCALL(uint preexistingHandle, bool ownsHandle) 
-            : base(new IntPtr((int)preexistingHandle), ownsHandle)
+            : base(NativeMethods.UIntToHandle(preexistingHandle), ownsHandle)
         {
         }
 
@@ -84,7 +85,7 @@ namespace JulMar.Atapi.Interop
         {
             if (handle != IntPtr.Zero)
             {
-                NativeMethods.lineDeallocateCall((uint)handle.ToInt32());
+                NativeMethods.lineDeallocateCall(NativeMethods.HandleToUInt(handle));
                 handle = IntPtr.Zero;
             }
             return true;
@@ -111,7 +112,7 @@ namespace JulMar.Atapi.Interop
         }
 
         internal HTLINE(uint preexistingHandle, bool ownsHandle)
-            : base(new IntPtr((int)preexistingHandle), ownsHandle)
+            : base(NativeMethods.UIntToHandle(preexistingHandle), ownsHandle)
         {
         }
 
@@ -119,7 +120,7 @@ namespace JulMar.Atapi.Interop
         {
             if (handle != IntPtr.Zero)
             {
-                NativeMethods.lineClose((uint)handle.ToInt32());
+                NativeMethods.lineClose(NativeMethods.HandleToUInt(handle));
                 handle = IntPtr.Zero;
             }
             return true;
@@ -146,7 +147,7 @@ namespace JulMar.Atapi.Interop
         }
 
         internal HTPHONE(uint preexistingHandle, bool ownsHandle)
-            : base(new IntPtr((int)preexistingHandle), ownsHandle)
+            : base(NativeMethods.UIntToHandle(preexistingHandle), ownsHandle)
         {
         }
 
@@ -154,7 +155,7 @@ namespace JulMar.Atapi.Interop
         {
             if (handle != IntPtr.Zero)
             {
-                NativeMethods.phoneClose((uint)handle.ToInt32());
+                NativeMethods.phoneClose(NativeMethods.HandleToUInt(handle));
                 handle = IntPtr.Zero;
             }
             return true;
@@ -181,7 +182,7 @@ namespace JulMar.Atapi.Interop
         }
 
         internal HTLINEAPP(uint preexistingHandle, bool ownsHandle)
-            : base(new IntPtr((int)(int)preexistingHandle), ownsHandle)
+            : base(NativeMethods.UIntToHandle(preexistingHandle), ownsHandle)
         {
         }
 
@@ -189,7 +190,7 @@ namespace JulMar.Atapi.Interop
         {
             if (handle != IntPtr.Zero)
             {
-                NativeMethods.lineShutdown((uint)this.handle.ToInt32());
+                NativeMethods.lineShutdown(NativeMethods.HandleToUInt(this.handle));
                 handle = IntPtr.Zero;
             }
             return true;
@@ -216,7 +217,7 @@ namespace JulMar.Atapi.Interop
         }
 
         internal HTPHONEAPP(uint preexistingHandle, bool ownsHandle)
-            : base(new IntPtr((int)preexistingHandle), ownsHandle)
+            : base(NativeMethods.UIntToHandle(preexistingHandle), ownsHandle)
         {
         }
 
@@ -224,7 +225,7 @@ namespace JulMar.Atapi.Interop
         {
             if (handle != IntPtr.Zero)
             {
-                NativeMethods.phoneShutdown((uint)this.handle.ToInt32());
+                NativeMethods.phoneShutdown(NativeMethods.HandleToUInt(this.handle));
                 handle = IntPtr.Zero;
             }
             return true;
@@ -273,7 +274,7 @@ namespace JulMar.Atapi.Interop
         internal static extern int lineCompleteCall(HTCALL hCall, IntPtr lpCompletionId, int mode, int messageId);
 
         [DllImport("Tapi32.dll", CharSet = CharSet.Auto)]
-        internal static extern int lineCompleteTransfer(HTCALL hCall, HTCALL htConsult, out uint htConfCall, int dwTransferMode);
+        internal static extern int lineCompleteTransfer(HTCALL hCall, HTCALL htConsult, IntPtr lphConfCall, int dwTransferMode);
 
         [DllImport("tapi32.dll", EntryPoint = "lineConfigDialogW", CharSet = CharSet.Auto)]
         internal static extern int lineConfigDialog(int dwDeviceID, IntPtr hwndOwner, string lpszDeviceClass);
@@ -294,10 +295,12 @@ namespace JulMar.Atapi.Interop
         internal static extern int lineDrop(HTCALL hCall, byte[] UserInfo, int dwSize);
 
         [DllImport("Tapi32.dll", EntryPoint="lineForwardW", CharSet = CharSet.Auto)]
-        internal static extern int lineForward(HTLINE hLine, int bAllAddresses, int dwAddressID, IntPtr lpForwardList, int dwNumRingsNoAnswer, out uint lphConsultCall, IntPtr lpCallParams);
+        internal static extern int lineForward(HTLINE hLine, int bAllAddresses, int dwAddressID, IntPtr lpForwardList, int dwNumRingsNoAnswer, IntPtr lphConsultCall, IntPtr lpCallParams);
 
-        [DllImport("Tapi32.dll", CharSet = CharSet.Auto)]
-        internal static extern int lineGatherDigits(HTCALL hCall, int dwDigitModes, out StringBuilder buffer, int numDigits, string termDigits, int firstDigitTimeout, int interDigitTimeout);
+        // lpsDigits is a caller-supplied buffer which TAPI fills ASYNCHRONOUSLY until LINE_GATHERDIGITS
+        // -> unmanaged memory that lives until completion (previously: out StringBuilder, marshalled incorrectly).
+        [DllImport("Tapi32.dll", EntryPoint = "lineGatherDigitsW", CharSet = CharSet.Auto)]
+        internal static extern int lineGatherDigits(HTCALL hCall, int dwDigitModes, IntPtr lpsDigits, int numDigits, string termDigits, int firstDigitTimeout, int interDigitTimeout);
 
         [DllImport("Tapi32.dll", EntryPoint="lineGatherDigitsW", CharSet = CharSet.Auto)]
         internal static extern int lineCancelGatherDigits(HTCALL hCall, int dwDigitModes, string buffer, int numDigits, string termDigits, int firstDigitTimeout, int interDigitTimeout);
@@ -360,7 +363,7 @@ namespace JulMar.Atapi.Interop
         internal static extern int lineInitializeEx(out uint hLineApp, IntPtr hAppHandle, TapiEventCallback CalllBack, string friendlyAppName, out int numDevices, ref int apiVersion, ref LINEINITIALIZEEXPARAMS lineExParms);
 
         [DllImport("Tapi32.dll", EntryPoint = "lineMakeCallW", CharSet = CharSet.Auto)]
-        internal static extern int lineMakeCall(HTLINE hLine, out uint hCall, string DestAddress, int CountryCode, IntPtr lpCallParams);
+        internal static extern int lineMakeCall(HTLINE hLine, IntPtr lphCall, string DestAddress, int CountryCode, IntPtr lpCallParams);
 
         [DllImport("Tapi32.dll", CharSet = CharSet.Auto)]
         internal static extern int lineNegotiateAPIVersion(HTLINEAPP hLineApp, int dwDeviceID, int dwAPILowVersion, int dwAPIHighVersion, out int lpdwAPIVersion, out LINEEXTENSIONID lpExtensionID);
@@ -368,8 +371,10 @@ namespace JulMar.Atapi.Interop
         [DllImport("Tapi32.dll", CharSet = CharSet.Auto)]
         internal static extern int lineNegotiateExtVersion(HTLINEAPP hLineApp, int dwDeviceID, int dwAPIVersion, int dwExtLowVersion, int dwExtHighVersion, out int dwExtVersion);
 
+        // lpCallParams as IntPtr (NULL or a LINECALLPARAMS block). Previously "ref LINECALLPARAMS" on a class
+        // -> marshalled as a pointer to a pointer, so TAPI would have read the address as dwTotalSize.
         [DllImport("Tapi32.dll", EntryPoint = "lineOpenW", CharSet = CharSet.Auto)]
-        internal static extern int lineOpen(HTLINEAPP hLineApp, int dwDeviceID, out uint hLine, int dwAPIVersion, int dwExtVersion, IntPtr dwCallbackInstance, int dwPrivileges, int dwMediaModes, ref LINECALLPARAMS lpCallParams);
+        internal static extern int lineOpen(HTLINEAPP hLineApp, int dwDeviceID, out uint hLine, int dwAPIVersion, int dwExtVersion, IntPtr dwCallbackInstance, int dwPrivileges, int dwMediaModes, IntPtr lpCallParams);
 
         [DllImport("Tapi32.dll", CharSet = CharSet.Auto)]
         internal static extern int lineMonitorDigits(HTCALL hCall, int digitModes);
@@ -384,10 +389,10 @@ namespace JulMar.Atapi.Interop
         internal static extern int linePark(HTCALL hCall, int parkMode, string address, IntPtr ndAddress);
 
         [DllImport("Tapi32.dll", EntryPoint = "linePickupW", CharSet = CharSet.Auto)]
-        internal static extern int linePickup(HTLINE hLine, int addressId, out uint hCall, string destAddress, string groupId);
+        internal static extern int linePickup(HTLINE hLine, int addressId, IntPtr lphCall, string destAddress, string groupId);
 
         [DllImport("Tapi32.dll", CharSet = CharSet.Auto)]
-        internal static extern int linePrepareAddToConference(HTCALL hConfCall, out uint hConsultCall, IntPtr lpCallParams);
+        internal static extern int linePrepareAddToConference(HTCALL hConfCall, IntPtr lphConsultCall, IntPtr lpCallParams);
 
         [DllImport("Tapi32.dll", EntryPoint = "lineRedirectW", CharSet = CharSet.Auto)]
         internal static extern int lineRedirect(HTCALL hCall, string address, int countryCode);
@@ -411,7 +416,7 @@ namespace JulMar.Atapi.Interop
         internal static extern int lineSetCallData(HTCALL hCall, byte[] pBuffer, int dwLength);
 
         [DllImport("Tapi32.dll", CharSet = CharSet.Auto)]
-        internal static extern int lineSetCallParams(HTCALL hCall, int dwBearerMode, int dwMinRate, int dwMaxRate, LINEDIALPARAMS ldp);
+        internal static extern int lineSetCallParams(HTCALL hCall, int dwBearerMode, int dwMinRate, int dwMaxRate, ref LINEDIALPARAMS lpDialParams); // by pointer, not by value
 
         [DllImport("Tapi32.dll", CharSet = CharSet.Auto)]
         internal static extern int lineSetCallPrivilege(HTCALL hCall, int privilege);
@@ -438,10 +443,10 @@ namespace JulMar.Atapi.Interop
         internal static extern int lineSetStatusMessages(HTLINE hLine, int dwLineStates, int dwAddressStates);
 
         [DllImport("Tapi32.dll", CharSet = CharSet.Auto)]
-        internal static extern int lineSetupConference(HTCALL hCall, HTLINE hLine, out uint htConferenceCall, out uint htConsultCall, int dwNumParties, IntPtr lpCallParams);
+        internal static extern int lineSetupConference(HTCALL hCall, HTLINE hLine, IntPtr lphConfCall, IntPtr lphConsultCall, int dwNumParties, IntPtr lpCallParams);
 
         [DllImport("Tapi32.dll", CharSet = CharSet.Auto)]
-        internal static extern int lineSetupTransfer(HTCALL hCall, out uint htConsultCall, IntPtr lpCallParams);
+        internal static extern int lineSetupTransfer(HTCALL hCall, IntPtr lphConsultCall, IntPtr lpCallParams);
 
         [DllImport("Tapi32.dll", CharSet = CharSet.Auto), ReliabilityContract(Consistency.WillNotCorruptState, Cer.Success)]
         internal static extern int lineShutdown(uint hTapi);
@@ -462,7 +467,7 @@ namespace JulMar.Atapi.Interop
         internal static extern int lineUnhold(HTCALL hCall);
 
         [DllImport("tapi32.dll", EntryPoint = "lineUnparkW", CharSet = CharSet.Auto)]
-        internal static extern int lineUnpark(HTLINE hLine, int addressID, out uint hCall, string parkAddress);
+        internal static extern int lineUnpark(HTLINE hLine, int addressID, IntPtr lphCall, string parkAddress);
 
         [DllImport("tapi32.dll", EntryPoint = "phoneClose", CharSet = CharSet.Auto)]
         internal static extern int phoneClose(uint hPhone);
@@ -489,9 +494,9 @@ namespace JulMar.Atapi.Interop
         internal static extern int phoneGetGain(HTPHONE hPhone, int dwHookSwitchDev, ref int lpdwGain);
 
         [DllImport("Tapi32.dll", EntryPoint = "phoneGetHookSwitch", CharSet = CharSet.Auto)]
-        internal static extern int phoneGetGain(HTPHONE hPhone, ref int lpdwHookSwitchDevs);
+        internal static extern int phoneGetHookSwitch(HTPHONE hPhone, ref int lpdwHookSwitchDevs); // was wrongly named phoneGetGain
 
-        [DllImport("Tapi32.dll", EntryPoint = "phoneGetHookIDW", CharSet = CharSet.Auto)]
+        [DllImport("Tapi32.dll", EntryPoint = "phoneGetIDW", CharSet = CharSet.Auto)] // was "phoneGetHookIDW", which does not exist
         internal static extern int phoneGetID(HTPHONE hPhone, IntPtr lpDeviceID, string lpszDeviceClass);
 
         [DllImport("Tapi32.dll", CharSet = CharSet.Auto)]
@@ -513,7 +518,7 @@ namespace JulMar.Atapi.Interop
         internal static extern int phoneGetVolume(HTPHONE hPhone, int dwHookSwitchDev, ref int lpdwVolume);
 
         [DllImport("Tapi32.dll", EntryPoint = "phoneInitializeExW", CharSet = CharSet.Auto)]
-        internal static extern int phoneInitializeEx(out uint hPhoneApp, uint hAppHandle, TapiEventCallback CalllBack, string friendlyAppName, out int numDevices, ref int apiVersion, ref PHONEINITIALIZEEXPARAMS phoneExParms);
+        internal static extern int phoneInitializeEx(out uint hPhoneApp, IntPtr hAppHandle, TapiEventCallback CalllBack, string friendlyAppName, out int numDevices, ref int apiVersion, ref PHONEINITIALIZEEXPARAMS phoneExParms);
 
         [DllImport("Tapi32.dll", CharSet = CharSet.Auto)]
         internal static extern int phoneNegotiateAPIVersion(HTPHONEAPP hPhoneApp, int dwDeviceID, int dwAPILowVersion, int dwAPIHighVersion, out int lpdwAPIVersion, out PHONEEXTENSIONID lpExtensionID);
@@ -1308,35 +1313,59 @@ namespace JulMar.Atapi.Interop
 
         internal static string GetString(byte[] buff, int offset, int len, int stringType)
         {
-            if (buff == null || buff.Length == 0 || len == 0)
+            if (buff == null || buff.Length == 0 || len <= 0)
                 return string.Empty;
 
-            Encoding enc = GetTextEncoding(stringType);
-            if (enc == null)
-                return string.Empty;
-
-            if ((len - offset) > (buff.Length - offset))
-                len = buff.Length - offset;
-            return enc.GetString(buff, offset, len).Replace("\0", "");
+            // Bounds check fixed (previously "(len - offset) > (buff.Length - offset)", i.e. only len > Length).
+            return GetStringRaw(buff, offset, len, stringType).Replace("\0", "");
         }
 
-        internal static void WriteByteArray(byte[] buff, IntPtr ptr, int offset)
+        /// <summary>
+        /// Reads a list of null-terminated strings (e.g. dwDeviceClasses, terminated by a double null)
+        /// in the given string format. Previously this was read byte by byte with BitConverter.ToChar (off by one,
+        /// Unicode characters at odd offsets).
+        /// </summary>
+        internal static string[] GetStringList(byte[] buff, int offset, int len, int stringType)
         {
-            if (ptr == IntPtr.Zero)
-                throw new ArgumentNullException("ptr");
-            if (buff == null || buff.Length == 0)
-                return;
+            if (buff == null || buff.Length == 0 || len <= 0)
+                return new string[0];
+            return GetStringRaw(buff, offset, len, stringType).Split(new[] { '\0' }, StringSplitOptions.RemoveEmptyEntries);
+        }
 
-            IntPtr dataPtr = Marshal.AllocHGlobal(buff.Length);
-            try
-            {
-                Marshal.Copy(buff, 0, dataPtr, buff.Length);
-                Marshal.WriteIntPtr(ptr, offset, dataPtr);
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(dataPtr);
-            }
+        private static string GetStringRaw(byte[] buff, int offset, int len, int stringType)
+        {
+            Encoding enc = GetTextEncoding(stringType);
+            if (enc == null || offset < 0 || offset >= buff.Length)
+                return string.Empty;
+            if (len > buff.Length - offset)
+                len = buff.Length - offset;
+            if (stringType == STRINGFORMAT_UNICODE)
+                len &= ~1; // never half a UTF-16 character
+            return enc.GetString(buff, offset, len);
+        }
+
+        /// <summary>
+        /// TAPI handles (HCALL, HLINE, ...) are DWORDs. One conversion uint &lt;-&gt; IntPtr for all of them
+        /// (sign-extended, as they were stored before), without OverflowException on x64.
+        /// </summary>
+        internal static IntPtr UIntToHandle(uint value)
+        {
+            return new IntPtr(unchecked((int)value));
+        }
+
+        internal static uint HandleToUInt(IntPtr value)
+        {
+            return unchecked((uint)value.ToInt64());
+        }
+
+        /// <summary>
+        /// dwParamX in LINEMESSAGE are DWORD_PTR. On x64, error codes (LINEERR_*, 0x8000xxxx) may arrive
+        /// zero- or sign-extended; IntPtr.ToInt32() then throws OverflowException, or a negative error code
+        /// is read as a positive number. Only the lower 32 bits are significant.
+        /// </summary>
+        internal static int ParamToInt(IntPtr value)
+        {
+            return unchecked((int)value.ToInt64());
         }
 
         private static Encoding GetTextEncoding(int stringType)
@@ -1346,9 +1375,11 @@ namespace JulMar.Atapi.Interop
                 case STRINGFORMAT_ASCII:
                     return ASCIIEncoding.ASCII;
                 case STRINGFORMAT_UNICODE:
-                    return UnicodeEncoding.Default;
+                    // previously "UnicodeEncoding.Default", which is Encoding.Default (the ANSI code page!); characters
+                    // above U+00FF came out garbled.
+                    return Encoding.Unicode;
                 case STRINGFORMAT_DBCS:
-                    return Encoding.GetEncoding(1252);
+                    return Encoding.Default; // system ANSI/DBCS code page instead of a fixed 1252
                 default:
                     break;
             }
@@ -1364,7 +1395,7 @@ namespace JulMar.Atapi.Interop
         internal int dwUsedSize;
         internal int dwOptions;
         internal IntPtr hEvent;
-        internal int dwCompletionKey;
+        internal IntPtr dwCompletionKey; // DWORD_PTR sized; Marshal.SizeOf is unchanged on x86 and x64 (padding)
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1375,7 +1406,7 @@ namespace JulMar.Atapi.Interop
         internal int dwUsedSize;
         internal int dwOptions;
         internal IntPtr hEvent;
-        internal int dwCompletionKey;
+        internal IntPtr dwCompletionKey; // DWORD_PTR sized, see LINEINITIALIZEEXPARAMS
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1614,7 +1645,28 @@ namespace JulMar.Atapi.Interop
         internal int dwDevSpecificSize;
         internal int dwDevSpecificOffset;
         internal int dwCallFeatures2;                // TAPI v2.0
-        internal DateTime tStateEntryTime;           // TAPI v2.0
+        internal SYSTEMTIME tStateEntryTime;         // TAPI v2.0 (SYSTEMTIME, 16 bytes; previously DateTime = OLE DATE, 8 bytes)
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct SYSTEMTIME
+    {
+        internal short wYear;
+        internal short wMonth;
+        internal short wDayOfWeek;
+        internal short wDay;
+        internal short wHour;
+        internal short wMinute;
+        internal short wSecond;
+        internal short wMilliseconds;
+
+        internal DateTime ToDateTime()
+        {
+            if (wYear < 1601 || wMonth < 1 || wMonth > 12 || wDay < 1 || wDay > DateTime.DaysInMonth(wYear, wMonth) ||
+                wHour < 0 || wHour > 23 || wMinute < 0 || wMinute > 59 || wSecond < 0 || wSecond > 59 || wMilliseconds < 0 || wMilliseconds > 999)
+                return DateTime.MinValue;
+            return new DateTime(wYear, wMonth, wDay, wHour, wMinute, wSecond, wMilliseconds, DateTimeKind.Local);
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)]
