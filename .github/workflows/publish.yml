@@ -1,0 +1,67 @@
+# Publishes the package attached to a GitHub release to nuget.org.
+#
+# The package is built and signed locally (author signature with the certificate
+# registered on nuget.org), then attached to a release named v<version>.
+# This workflow does not build anything. It checks the signature and pushes the
+# package using a short-lived API key from nuget.org Trusted Publishing.
+
+name: Publish to nuget.org
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PACKAGE_ID: ParoIT.Atapi
+      SIGNING_CERT_SHA256: A12BC386314DC57A378981C90D5E67177050346A421572F0DFDE72D35DC1F500
+    steps:
+      - name: Download release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --pattern '*.nupkg' --pattern '*.snupkg' --dir artifacts
+          Get-ChildItem artifacts | Format-Table Name, Length
+
+      - name: Check package name and version
+        shell: pwsh
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          $expected = "artifacts/$($env:PACKAGE_ID).$version.nupkg"
+          $packages = @(Get-ChildItem artifacts -Filter *.nupkg)
+          if ($packages.Count -ne 1 -or -not (Test-Path $expected)) {
+            throw "Expected exactly $expected, found: $($packages.Name -join ', ')"
+          }
+
+      - name: Verify author signature
+        shell: pwsh
+        run: |
+          dotnet nuget verify --all artifacts/*.nupkg --certificate-fingerprint $env:SIGNING_CERT_SHA256
+          if ($LASTEXITCODE -ne 0) { throw "Signature check failed" }
+
+      - name: Get a short-lived nuget.org API key
+        id: login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: ${{ secrets.NUGET_USER }}
+
+      - name: Push to nuget.org
+        shell: pwsh
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: |
+          dotnet nuget push artifacts/*.nupkg --api-key $env:NUGET_API_KEY --source https://api.nuget.org/v3/index.json --skip-duplicate
+          if ($LASTEXITCODE -ne 0) { throw "Push failed" }
